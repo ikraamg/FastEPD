@@ -3018,6 +3018,62 @@ static void bbepDarkenWhitePixels(FASTEPDSTATE *pState)
 } /* bbepDarkenWhitePixels() */
 
 //
+// 4-bit mode: the gray matrix pushes each level some net amount (darken minus lighten passes). Each level gets
+// that many fewer darken (or lighten) passes in the clear, so every pixel nets zero pushes per update.
+//
+static void bbepBalancedClear4Bit(FASTEPDSTATE *pState)
+{
+    int i, n, pass, dy, iDMAOff, iPasses = pState->panelDef.iMatrixSize / 16;
+    const uint8_t *pMatrix = pState->panelDef.pGrayMatrix;
+    uint8_t u8Darken[16], u8Lighten[16], u8Push[16], u8LUTU[256], u8LUTL[256], *s, *d;
+
+    for (i = 0; i < 16; i++) {
+        int iNet = 0;
+        for (n = 0; n < iPasses; n++) iNet += (pMatrix[i * iPasses + n] == 1) - (pMatrix[i * iPasses + n] == 2);
+        u8Darken[i] = 8 - ((iNet > 0) ? ((iNet > 8) ? 8 : iNet) : 0);
+        u8Lighten[i] = 8 - ((iNet < 0) ? ((-iNet > 8) ? 8 : -iNet) : 0);
+    }
+    for (pass = 0; pass < 16; pass++) { // 8 darken passes, then 8 lighten; a level skips its first darkens or last lightens
+        for (i = 0; i < 16; i++) {
+            u8Push[i] = (pass < 8) ? ((pass >= 8 - u8Darken[i]) ? 1 : 0) : ((pass - 8 < u8Lighten[i]) ? 2 : 0);
+        }
+        for (i = 0; i < 256; i++) {
+            u8LUTL[i] = (pState->iFlags & BB_PANEL_FLAG_MIRROR_X) ? ((u8Push[i & 0xf] << 2) | u8Push[i >> 4])
+                                                                  : ((u8Push[i >> 4] << 2) | u8Push[i & 0xf]);
+            u8LUTU[i] = u8LUTL[i] << 4;
+        }
+        bbepRowControl(pState, ROW_START);
+        iDMAOff = 0;
+        for (i = 0; i < pState->native_height; i++) {
+            d = &pState->dma_buf[iDMAOff];
+            dy = (pState->iFlags & BB_PANEL_FLAG_MIRROR_Y) ? pState->native_height - 1 - i : i;
+            s = &pState->pCurrent[dy * (pState->native_width / 2)];
+            if (pState->iFlags & BB_PANEL_FLAG_MIRROR_X) {
+                s += (pState->native_width / 2) - 8;
+                for (n = 0; n < (pState->native_width / 4); n += 4) {
+                    d[n + 0] = (u8LUTU[s[7]] | u8LUTL[s[6]]);
+                    d[n + 1] = (u8LUTU[s[5]] | u8LUTL[s[4]]);
+                    d[n + 2] = (u8LUTU[s[3]] | u8LUTL[s[2]]);
+                    d[n + 3] = (u8LUTU[s[1]] | u8LUTL[s[0]]);
+                    s -= 8;
+                }
+            } else {
+                for (n = 0; n < (pState->native_width / 4); n += 4) {
+                    d[n + 0] = (u8LUTU[s[0]] | u8LUTL[s[1]]);
+                    d[n + 1] = (u8LUTU[s[2]] | u8LUTL[s[3]]);
+                    d[n + 2] = (u8LUTU[s[4]] | u8LUTL[s[5]]);
+                    d[n + 3] = (u8LUTU[s[6]] | u8LUTL[s[7]]);
+                    s += 8;
+                }
+            }
+            bbepWriteRow(pState, d, (pState->native_width / 4), (i!=0));
+            iDMAOff ^= (pState->native_width / 4);
+        }
+        delayMicroseconds(230);
+    } // for pass
+} /* bbepBalancedClear4Bit() */
+
+//
 // Perform a full (flashing) update given the current mode and pixels
 // The time to perform the update can vary greatly depending on the pixel mode
 // and selected options
@@ -3050,13 +3106,17 @@ int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *
     switch (iClearMode) {
         case CLEAR_SLOW:
         case CLEAR_FAST:
-            n = 8;
-            if (pState->mode == BB_MODE_1BPP && !pRect && pState->iFullPasses <= n) {
-                bbepDarkenWhitePixels(pState);
-                n -= pState->iFullPasses;
+            if (pState->mode == BB_MODE_4BPP && !pRect && pState->panelDef.pGrayMatrix) {
+                bbepBalancedClear4Bit(pState);
+            } else {
+                n = 8;
+                if (pState->mode == BB_MODE_1BPP && !pRect && pState->iFullPasses <= n) {
+                    bbepDarkenWhitePixels(pState);
+                    n -= pState->iFullPasses;
+                }
+                bbepClear(pState, BB_CLEAR_DARKEN, n, pRect);
+                bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
             }
-            bbepClear(pState, BB_CLEAR_DARKEN, n, pRect);
-            bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
             if (iClearMode == CLEAR_SLOW) {
                 bbepClear(pState, BB_CLEAR_DARKEN, 8, pRect);
                 bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
