@@ -2975,6 +2975,49 @@ int bbepFastUpdate(FASTEPDSTATE *pState, bool bKeepOn)
     return pState->last_error;
 } /* bbepFastUpdate() */
 //
+// After a clear, 1-bit mode darkens only the black pixels (iFullPasses passes). Giving the white pixels
+// that many darken passes first, and the clear that many fewer, nets every pixel to zero pushes per update.
+//
+static void bbepDarkenWhitePixels(FASTEPDSTATE *pState)
+{
+    int i, n, pass, dy, iDMAOff;
+    uint8_t *s, *d;
+
+    for (i = 0; i < pState->native_height; i++) {
+        dy = (pState->iFlags & BB_PANEL_FLAG_MIRROR_Y) ? pState->native_height - 1 - i : i;
+        s = &pState->pCurrent[i * (pState->native_width/8)];
+        d = &pState->pTemp[dy * (pState->native_width/4)];
+        if (pState->iFlags & BB_PANEL_FLAG_MIRROR_X) {
+            s += (pState->native_width/8) - 1;
+            for (n = 0; n < (pState->native_width / 4); n += 4) {
+                uint8_t dram2 = *s--;
+                uint8_t dram1 = *s--;
+                *(uint16_t *)&d[n] = LUTB_16[dram2 ^ 0xff];
+                *(uint16_t *)&d[n+2] = LUTB_16[dram1 ^ 0xff];
+            }
+        } else {
+            for (n = 0; n < (pState->native_width / 4); n += 4) {
+                uint8_t dram1 = *s++;
+                uint8_t dram2 = *s++;
+                *(uint16_t *)&d[n+2] = LUTB_16[dram2 ^ 0xff];
+                *(uint16_t *)&d[n] = LUTB_16[dram1 ^ 0xff];
+            }
+        }
+    } // for i
+    for (pass = 0; pass < pState->iFullPasses; pass++) {
+        bbepRowControl(pState, ROW_START);
+        iDMAOff = 0;
+        for (i = 0; i < pState->native_height; i++) {
+            d = &pState->dma_buf[iDMAOff];
+            memcpy(d, &pState->pTemp[i * (pState->native_width / 4)], pState->native_width/4);
+            bbepWriteRow(pState, d, (pState->native_width / 4), (i!=0));
+            iDMAOff ^= (pState->native_width/4);
+        }
+        delayMicroseconds(230);
+    } // for pass
+} /* bbepDarkenWhitePixels() */
+
+//
 // Perform a full (flashing) update given the current mode and pixels
 // The time to perform the update can vary greatly depending on the pixel mode
 // and selected options
@@ -3006,14 +3049,18 @@ int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *
 
     switch (iClearMode) {
         case CLEAR_SLOW:
-            bbepClear(pState, BB_CLEAR_DARKEN, 8, pRect);
-            bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
-            bbepClear(pState, BB_CLEAR_DARKEN, 8, pRect);
-            bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
-            break;
         case CLEAR_FAST:
-            bbepClear(pState, BB_CLEAR_DARKEN, 8, pRect);
+            n = 8;
+            if (pState->mode == BB_MODE_1BPP && !pRect && pState->iFullPasses <= n) {
+                bbepDarkenWhitePixels(pState);
+                n -= pState->iFullPasses;
+            }
+            bbepClear(pState, BB_CLEAR_DARKEN, n, pRect);
             bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
+            if (iClearMode == CLEAR_SLOW) {
+                bbepClear(pState, BB_CLEAR_DARKEN, 8, pRect);
+                bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
+            }
             break;
         case CLEAR_WHITE:
             if (pState->panelDef.flags & BB_PANEL_FLAG_DARK) {
